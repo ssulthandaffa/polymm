@@ -331,8 +331,11 @@ async fn login(cfg: &Config) -> Result<(RawClient, Signer, Address)> {
         }
         WalletKind::Deposit => {
             builder = builder.signature_type(SignatureType::Poly1271);
-            cfg.funder
-                .context("POLYMM_WALLET=deposit needs POLYMM_FUNDER set to the Deposit Wallet address")?
+            let wallet = cfg
+                .funder
+                .context("POLYMM_WALLET=deposit needs POLYMM_FUNDER set to the Deposit Wallet address")?;
+            check_deposit_owner(&cfg.rpc_url, wallet, eoa).await?;
+            wallet
         }
     };
     if cfg.wallet != WalletKind::Eoa {
@@ -340,6 +343,49 @@ async fn login(cfg: &Config) -> Result<(RawClient, Signer, Address)> {
     }
     let client = builder.authenticate().await?;
     Ok((client, signer, maker))
+}
+
+/// A Deposit Wallet only honours orders signed by its owner. A private key
+/// for any other address still logs in to the CLOB, and then every order is
+/// rejected, so compare against the wallet's on-chain `owner()` up front.
+async fn check_deposit_owner(rpc_url: &str, wallet: Address, signer: Address) -> Result<()> {
+    use alloy::providers::{Provider as _, ProviderBuilder};
+    const OWNER_SELECTOR: &str = "0x8da5cb5b";
+    let provider = ProviderBuilder::new()
+        .connect(rpc_url)
+        .await
+        .with_context(|| format!("connect {rpc_url}"))?;
+    let call = serde_json::json!({ "to": wallet, "data": OWNER_SELECTOR });
+    let reply = tokio::time::timeout(
+        SHUTDOWN_CALL_TIMEOUT,
+        provider.raw_request::<_, String>("eth_call".into(), (call, "latest")),
+    )
+    .await;
+    let owner = match reply {
+        Ok(Ok(hex)) => {
+            let hex = hex.trim_start_matches("0x");
+            if hex.len() < 40 {
+                bail!("{wallet} returned no owner; is POLYMM_FUNDER really a Deposit Wallet?");
+            }
+            Address::from_str(&hex[hex.len() - 40..])?
+        }
+        Ok(Err(e)) => {
+            warn!(error = %e, "could not read the Deposit Wallet owner; skipping the signer check");
+            return Ok(());
+        }
+        Err(_) => {
+            warn!("reading the Deposit Wallet owner timed out; skipping the signer check");
+            return Ok(());
+        }
+    };
+    if owner != signer {
+        bail!(
+            "POLYMARKET_PRIVATE_KEY belongs to {signer}, but Deposit Wallet {wallet} is owned by \
+             {owner}; use the owner's private key"
+        );
+    }
+    info!(%signer, %wallet, "private key matches the Deposit Wallet owner");
+    Ok(())
 }
 
 /// Refreshes the exchange's cached collateral balance and allowance. Deposit
@@ -386,9 +432,10 @@ async fn read_balance(client: &AuthClient) -> Result<Decimal> {
 }
 
 async fn balance(cfg: &Config) -> Result<()> {
-    let (client, _, maker) = login(cfg).await?;
+    let (client, signer, maker) = login(cfg).await?;
     let client: AuthClient = Arc::new(client);
     refresh_allowance(&client).await?;
+    println!("signer {}", signer.address());
     let r = client
         .balance_allowance(BalanceAllowanceRequest::builder().asset_type(AssetType::Collateral).build())
         .await?;
