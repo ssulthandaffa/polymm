@@ -74,3 +74,19 @@ journalctl -u polymm-paper -f            # log live
    cancel market, trade history, dan rantai heartbeat. Risikonya maksimal dua
    bid 5 share di 1¢ (~$0,10). Semua langkah harus `PASS`.
 3. Baru setelah itu `live --confirm`, dengan service terpisah dan batas kecil.
+
+## Railway
+
+Repo ini sudah punya `Dockerfile`, dan Railway memakainya otomatis. Jangan
+pakai builder bawaan Railway: builder itu memakai Rust 1.85, sedangkan
+dependensi butuh 1.91+. Itu penyebab build pertama gagal.
+
+- **Start command:** sudah diatur di `Dockerfile` (`polymm paper`). Untuk live,
+  set Custom Start Command service menjadi `polymm live --confirm`.
+- **Volume:** wajib terpasang di `/data`. Tanpa volume, ledger dan file pending
+  hilang setiap redeploy, dan kill switch ikut ter-reset.
+- **Variabel:** isi `POLYMM_*` di tab Variables. Untuk live juga
+  `POLYMARKET_PRIVATE_KEY`, `POLYMM_WALLET=deposit`, dan `POLYMM_FUNDER`. Jangan
+  isi private key di repo.
+- **Domain/port:** tidak perlu, karena bot ini worker tanpa HTTP server.
+- **Ringkasan hasil:** `railway ssh` ke service, lalu jalankan `polymm report`.

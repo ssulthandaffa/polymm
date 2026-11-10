@@ -1,4 +1,5 @@
-# Build stage: the crate uses edition 2024 and let-chains (Rust 1.88+).
+# Build stage: dependencies need Rust 1.91+ (alloy-tx-macros); the crate
+# itself uses edition 2024 and let-chains.
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -18,5 +19,6 @@ ENV POLYMM_DATA_DIR=/data \
 WORKDIR /data
 # SIGTERM makes polymm pull orders and wait up to 10 min for settles.
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["polymm"]
-CMD ["paper"]
+# A full CMD (no ENTRYPOINT), so a platform start command such as
+# `polymm live --confirm` replaces it cleanly.
+CMD ["polymm", "paper"]
