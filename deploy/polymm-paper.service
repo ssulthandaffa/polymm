@@ -1,0 +1,25 @@
+[Unit]
+Description=polymm paper trading (Polymarket 5m crypto market maker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/polymm
+EnvironmentFile=/opt/polymm/.env
+Environment=RUST_LOG=polymm=info,polymarket_client_sdk_v2=warn
+ExecStart=/opt/polymm/polymm paper
+# polymm handles SIGTERM like Ctrl-C: it pulls orders and waits up to 10
+# minutes for pending markets to settle. Give it that long before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=660
+Restart=always
+RestartSec=15
+# A crash loop backs off instead of hammering the APIs.
+StartLimitIntervalSec=600
+StartLimitBurst=10
+MemoryMax=300M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

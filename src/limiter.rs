@@ -1,0 +1,96 @@
+//! Client-side budget for order posts, shared by every asset loop.
+//!
+//! The CLOB meters orders per signer with a token bucket (Standard tier: 40
+//! tokens/s, burst 60) and rejects a whole batch when the bucket cannot cover
+//! every order in it. Staying under a smaller bucket here keeps batches from
+//! being refused, and a cooldown after a 429/425/503 backs off as the docs ask.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+pub const RATE_PER_SEC: f64 = 30.0;
+pub const BURST: f64 = 45.0;
+
+pub struct OrderLimiter {
+    state: Mutex<State>,
+    rate: f64,
+    burst: f64,
+}
+
+struct State {
+    tokens: f64,
+    refilled_at: Instant,
+    cooldown_until: Option<Instant>,
+}
+
+impl Default for OrderLimiter {
+    fn default() -> Self {
+        Self::new(RATE_PER_SEC, BURST)
+    }
+}
+
+impl OrderLimiter {
+    pub fn new(rate: f64, burst: f64) -> Self {
+        Self {
+            state: Mutex::new(State {
+                tokens: burst,
+                refilled_at: Instant::now(),
+                cooldown_until: None,
+            }),
+            rate,
+            burst,
+        }
+    }
+
+    /// Takes `n` tokens if all are available now; never waits.
+    pub fn try_take(&self, n: usize) -> bool {
+        let now = Instant::now();
+        let mut s = self.state.lock().expect("limiter lock");
+        if s.cooldown_until.is_some_and(|t| now < t) {
+            return false;
+        }
+        let elapsed = now.duration_since(s.refilled_at).as_secs_f64();
+        s.tokens = (s.tokens + elapsed * self.rate).min(self.burst);
+        s.refilled_at = now;
+        let n = n as f64;
+        if s.tokens >= n {
+            s.tokens -= n;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Blocks posts for `d`, for rate-limit and engine-restart responses.
+    pub fn cool_down(&self, d: Duration) {
+        let until = Instant::now() + d;
+        let mut s = self.state.lock().expect("limiter lock");
+        s.cooldown_until = Some(s.cooldown_until.map_or(until, |t| t.max(until)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_then_refill() {
+        let l = OrderLimiter::new(10.0, 15.0);
+        assert!(l.try_take(15));
+        assert!(!l.try_take(1));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(l.try_take(5));
+        assert!(!l.try_take(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_blocks_until_it_ends() {
+        let l = OrderLimiter::new(10.0, 15.0);
+        l.cool_down(Duration::from_secs(5));
+        assert!(!l.try_take(1));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(l.try_take(1));
+    }
+}
