@@ -9,9 +9,9 @@
 //! dropped response into permanent order cancellation. This loop reads the
 //! expected ID from the rejection and resends at once.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use polymarket_client_sdk_v2::auth::Uuid;
 use polymarket_client_sdk_v2::error::Status;
@@ -21,33 +21,46 @@ use tracing::{debug, warn};
 use crate::venue::AuthClient;
 
 const INTERVAL: Duration = Duration::from_secs(5);
-const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_millis(700);
-/// The server expires a registration after 10 s; treat it as at risk sooner.
-pub const FRESH_FOR: Duration = Duration::from_secs(8);
+/// Resends after an ID mismatch within one interval, before backing off.
+const MAX_MISMATCH_RESENDS: u32 = 2;
+/// The server expires a registration 10 s after the last accepted send. One
+/// timed-out send plus its retry stays inside this window, so a single slow
+/// request does not make the engine pull its ladders.
+pub const FRESH_FOR: Duration = Duration::from_secs(9);
 
 #[derive(Default)]
 pub struct Heartbeat {
-    /// Unix milliseconds of the last accepted send, 0 before the first.
-    last_accepted_ms: AtomicU64,
+    /// When the last accepted send left this process. The server accepted
+    /// it no earlier, so this is a safe lower bound. Monotonic, so a clock
+    /// step cannot make a dead loop look alive.
+    last_accepted: Mutex<Option<Instant>>,
+    /// Set when the very first send was answered with someone else's ID:
+    /// another process (a running bot, or one that just died) is sending
+    /// heartbeats on this API key.
+    foreign_chain: AtomicBool,
 }
 
 impl Heartbeat {
     pub fn fresh(&self) -> bool {
-        let last = self.last_accepted_ms.load(Ordering::Relaxed);
-        last > 0 && now_ms().saturating_sub(last) < FRESH_FOR.as_millis() as u64
+        self.last_accepted
+            .lock()
+            .expect("heartbeat lock")
+            .is_some_and(|t| t.elapsed() < FRESH_FOR)
     }
 
-    fn accepted(&self) {
-        self.last_accepted_ms.store(now_ms(), Ordering::Relaxed);
+    pub fn saw_foreign_chain(&self) -> bool {
+        self.foreign_chain.load(Ordering::Relaxed)
     }
-}
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or_default()
+    fn accepted(&self, sent_at: Instant) {
+        *self.last_accepted.lock().expect("heartbeat lock") = Some(sent_at);
+    }
+
+    fn ever_accepted(&self) -> bool {
+        self.last_accepted.lock().expect("heartbeat lock").is_some()
+    }
 }
 
 /// What the server expects next after a rejected send, if the rejection says.
@@ -92,19 +105,29 @@ pub fn spawn(client: AuthClient) -> (Arc<Heartbeat>, JoinHandle<()>) {
             ticker.tick().await;
             // Keep trying within this interval; sends are serialized.
             let deadline = tokio::time::Instant::now() + INTERVAL - RETRY_DELAY;
+            let mut mismatches = 0;
             loop {
+                let sent_at = Instant::now();
+                let mut resend_now = false;
                 match tokio::time::timeout(SEND_TIMEOUT, client.post_heartbeat(id)).await {
                     Ok(Ok(r)) => {
                         id = Some(r.heartbeat_id);
-                        s.accepted();
+                        s.accepted(sent_at);
                         debug!("heartbeat accepted");
                         break;
                     }
                     Ok(Err(e)) => match classify(&e) {
                         Rejection::Expected(expected) => {
+                            if !s.ever_accepted() && expected.is_some() {
+                                s.foreign_chain.store(true, Ordering::Relaxed);
+                            }
                             debug!(?expected, "heartbeat id mismatch, resending with expected id");
                             id = expected;
-                            continue;
+                            mismatches += 1;
+                            resend_now = mismatches <= MAX_MISMATCH_RESENDS;
+                            if !resend_now {
+                                warn!("heartbeat id keeps mismatching; is another process using this API key?");
+                            }
                         }
                         Rejection::Other => warn!(error = %e, "heartbeat rejected"),
                     },
@@ -113,7 +136,9 @@ pub fn spawn(client: AuthClient) -> (Arc<Heartbeat>, JoinHandle<()>) {
                 if tokio::time::Instant::now() + RETRY_DELAY >= deadline {
                     break;
                 }
-                tokio::time::sleep(RETRY_DELAY).await;
+                if !resend_now {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
             }
         }
     });
@@ -147,10 +172,18 @@ mod tests {
     fn fresh_only_after_a_recent_accept() {
         let h = Heartbeat::default();
         assert!(!h.fresh());
-        h.accepted();
+        h.accepted(Instant::now());
         assert!(h.fresh());
-        h.last_accepted_ms
-            .store(now_ms() - FRESH_FOR.as_millis() as u64 - 1, Ordering::Relaxed);
+        h.accepted(Instant::now() - FRESH_FOR - Duration::from_millis(1));
         assert!(!h.fresh());
+    }
+
+    #[test]
+    fn one_timeout_and_retry_stay_fresh() {
+        // Accepted send at t0; the next one (t0+5) times out after
+        // SEND_TIMEOUT, and its retry leaves RETRY_DELAY later.
+        let retry_sent = INTERVAL + SEND_TIMEOUT + RETRY_DELAY;
+        assert!(retry_sent < FRESH_FOR);
+        assert!(FRESH_FOR < Duration::from_secs(10));
     }
 }

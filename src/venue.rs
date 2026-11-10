@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::Result;
 use futures::StreamExt as _;
@@ -11,9 +12,11 @@ use polymarket_client_sdk_v2::clob;
 use polymarket_client_sdk_v2::clob::types::request::{
     CancelMarketOrderRequest, OrdersRequest, TradesRequest,
 };
-use polymarket_client_sdk_v2::clob::types::{OrderStatusType, OrderType, Side, TradeStatusType};
+use polymarket_client_sdk_v2::clob::types::{
+    OrderStatusType, OrderType, Side, SignedOrder, TradeStatusType,
+};
 use polymarket_client_sdk_v2::types::{Address, Decimal, U256};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::book::BookView;
 use crate::heartbeat::Heartbeat;
@@ -31,6 +34,8 @@ const MAX_PAGES: usize = 50;
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Pause after a 429 (rate limit), 425 (engine restart) or 503 (paused).
 const BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+const BALANCE_ALERT_AFTER: u32 = 5;
+const BALANCE_ALERT_EVERY: u32 = 100;
 
 fn is_backoff_status(e: &polymarket_client_sdk_v2::error::Error) -> bool {
     e.downcast_ref::<polymarket_client_sdk_v2::error::Status>()
@@ -357,6 +362,14 @@ pub struct LiveVenue {
     /// Shared by all asset loops: the exchange meters orders per signer.
     pub limiter: Arc<OrderLimiter>,
     pub heartbeat: Arc<Heartbeat>,
+    /// Consecutive batches with balance/allowance rejections.
+    pub balance_rejections: AtomicU32,
+}
+
+/// A batch entry counts as placed only with an order ID and no error: the
+/// exchange reports some per-order errors with `success: true` and an empty ID.
+fn order_accepted(success: bool, order_id: &str, error_msg: &str) -> bool {
+    success && !order_id.is_empty() && error_msg.is_empty()
 }
 
 impl LiveVenue {
@@ -384,29 +397,26 @@ impl LiveVenue {
     /// Signs and posts in batches while the rate budget allows; the rest
     /// waits for the next cycle. Rejections other than a post-only cross are
     /// logged at warn, since they usually mean a setup problem (balance,
-    /// allowance, auth) rather than market movement.
+    /// allowance, auth) rather than market movement. Never fails after the
+    /// first batch went out, so orders already placed are always reported.
     async fn post(&self, market: &Market, bids: &[(U256, Level)]) -> Result<Vec<RestingOrder>> {
         let mut accepted = Vec::new();
-        for chunk in bids.chunks(self.batch_size) {
-            if !self.limiter.try_take(chunk.len()) {
-                debug!(slug = %market.slug, left = bids.len() - accepted.len(), "order rate budget used, rest next cycle");
+        let mut rest = bids;
+        while !rest.is_empty() {
+            let granted = self.limiter.take_up_to(rest.len().min(self.batch_size));
+            if granted == 0 {
+                debug!(slug = %market.slug, left = rest.len(), "order rate budget used, rest next cycle");
                 break;
             }
-            let mut signed = Vec::with_capacity(chunk.len());
-            for (token, level) in chunk {
-                let order = self
-                    .client
-                    .limit_order()
-                    .token_id(*token)
-                    .side(Side::Buy)
-                    .price(level.price)
-                    .size(level.size)
-                    .order_type(OrderType::GTC)
-                    .post_only(true)
-                    .build()
-                    .await?;
-                signed.push(self.client.sign(&self.signer, order).await?);
-            }
+            let (chunk, tail) = rest.split_at(granted);
+            rest = tail;
+            let signed = match self.sign_all(chunk).await {
+                Ok(signed) => signed,
+                Err(e) => {
+                    warn!(slug = %market.slug, error = %e, "could not build or sign orders");
+                    break;
+                }
+            };
             match self.client.post_orders(signed).await {
                 // Assumes the batch endpoint answers in submission order. If it
                 // ever does not, the trade-based floor in the engine still
@@ -414,17 +424,16 @@ impl LiveVenue {
                 Ok(responses) => {
                     let mut problems: HashMap<String, usize> = HashMap::new();
                     for (r, (token, level)) in responses.into_iter().zip(chunk) {
-                        if r.success {
+                        let msg = r.error_msg.clone().unwrap_or_default();
+                        if order_accepted(r.success, &r.order_id, &msg) {
                             accepted.push(RestingOrder::new(r.order_id, *token, level));
-                            continue;
-                        }
-                        let msg = r.error_msg.unwrap_or_default();
-                        if msg.contains("crosses book") {
+                        } else if msg.contains("crosses") {
                             debug!(slug = %market.slug, price = %level.price, "post-only order would cross");
                         } else {
                             *problems.entry(msg).or_default() += 1;
                         }
                     }
+                    self.note_balance_rejections(&problems, !accepted.is_empty());
                     for (msg, n) in problems {
                         warn!(slug = %market.slug, orders = n, error = %msg, "orders rejected");
                     }
@@ -439,6 +448,49 @@ impl LiveVenue {
             }
         }
         Ok(accepted)
+    }
+
+    async fn sign_all(&self, chunk: &[(U256, Level)]) -> Result<Vec<SignedOrder>> {
+        let mut signed = Vec::with_capacity(chunk.len());
+        for (token, level) in chunk {
+            let order = self
+                .client
+                .limit_order()
+                .token_id(*token)
+                .side(Side::Buy)
+                .price(level.price)
+                .size(level.size)
+                .order_type(OrderType::GTC)
+                .post_only(true)
+                .build()
+                .await?;
+            signed.push(self.client.sign(&self.signer, order).await?);
+        }
+        Ok(signed)
+    }
+
+    /// Orders failing for balance or allowance usually mean free pUSD is
+    /// tied up in resting bids or in winnings not yet redeemed. Says so once
+    /// the rejections persist, instead of only repeating the raw message.
+    fn note_balance_rejections(&self, problems: &HashMap<String, usize>, any_accepted: bool) {
+        let balance_issue = problems.keys().any(|m| {
+            let m = m.to_lowercase();
+            m.contains("balance") || m.contains("allowance")
+        });
+        if !balance_issue {
+            if any_accepted {
+                self.balance_rejections.store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+        let n = self.balance_rejections.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == BALANCE_ALERT_AFTER || n.is_multiple_of(BALANCE_ALERT_EVERY) {
+            error!(
+                batches = n,
+                "orders keep failing for balance/allowance: free pUSD is short. Redeem settled \
+                 winnings in the Polymarket UI, deposit more, or lower POLYMM_MAX_COST_PER_MARKET"
+            );
+        }
     }
 
     async fn cancel(&self, ids: &[String]) -> Result<Vec<String>> {
@@ -471,6 +523,9 @@ pub async fn live_fills(client: &AuthClient, maker: Address, market: &Market) ->
         .maker_address(maker)
         .build();
     let mut fills = Fills::default();
+    // A leg is ours if it carries our API key or our maker address; the key
+    // does not depend on how the wallet type reports the maker address.
+    let key = client.credentials().key();
     // Keyed per maker leg, which is correct whether the API returns one row
     // per match or one row per maker order.
     let mut seen = HashSet::new();
@@ -481,7 +536,11 @@ pub async fn live_fills(client: &AuthClient, maker: Address, market: &Market) ->
             if trade.status == TradeStatusType::Failed {
                 continue;
             }
-            for mo in trade.maker_orders.iter().filter(|mo| mo.maker_address == maker) {
+            for mo in trade
+                .maker_orders
+                .iter()
+                .filter(|mo| mo.maker_address == maker || mo.owner == key)
+            {
                 if seen.insert((trade.id.clone(), mo.order_id.clone())) {
                     fills.add(market, mo.asset_id, mo.price, mo.matched_amount);
                 }
@@ -520,6 +579,15 @@ mod tests {
 
     fn bid(price: Decimal, size: Decimal) -> (U256, Level) {
         (U256::from(1), Level { price, size })
+    }
+
+    #[test]
+    fn batch_entry_needs_an_id_and_no_error() {
+        assert!(order_accepted(true, "0xabc", ""));
+        assert!(!order_accepted(true, "", "post-only mode: only post-only orders and cancels are allowed"));
+        assert!(!order_accepted(true, "", ""));
+        assert!(!order_accepted(true, "0xabc", "not enough balance / allowance"));
+        assert!(!order_accepted(false, "0xabc", ""));
     }
 
     #[test]

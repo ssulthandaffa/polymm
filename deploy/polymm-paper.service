@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/polymm
 EnvironmentFile=/opt/polymm/.env
-Environment=RUST_LOG=polymm=info,polymarket_client_sdk_v2=warn
+Environment=RUST_LOG=polymm=info,polymarket_client_sdk_v2=warn,polymarket_client_sdk_v2::serde_helpers=error
 ExecStart=/opt/polymm/polymm paper
 # polymm handles SIGTERM like Ctrl-C: it pulls orders and waits up to 10
 # minutes for pending markets to settle. Give it that long before SIGKILL.

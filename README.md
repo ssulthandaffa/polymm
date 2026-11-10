@@ -129,16 +129,27 @@ disimpan di `data/<paper|live>-markets.jsonl`. Market tanpa fill tidak dicatat.
   memakai ID yang diharapkan server dan langsung mengirim ulang. Exchange
   membatalkan semua order kalau 10 detik tanpa heartbeat yang diterima. Bot
   baru mulai mengutip setelah heartbeat pertama diterima, dan menarik ladder
-  kalau heartbeat terakhir yang diterima sudah lebih dari 8 detik lalu. Kalau
-  proses mati, heartbeat berhenti dan exchange membatalkan order yang tersisa.
+  kalau heartbeat terakhir yang diterima dikirim lebih dari 9 detik lalu. Satu
+  heartbeat yang timeout beserta retry-nya masih masuk dalam batas itu. Waktu
+  dicatat saat request dikirim, memakai jam monotonik. Kalau proses mati,
+  heartbeat berhenti dan exchange membatalkan order yang tersisa.
 - **Rate limit.** Exchange membatasi order per signer (tier Standard: 40/detik,
   burst 60, dan satu batch ditolak utuh kalau token kurang). Bot memakai
   budget bersama untuk semua aset (30/detik, burst 45), mengirim UP dan DOWN
   bergantian, dan berhenti mengirim selama 5 detik setelah 429, 425 (matching
   engine restart), atau 503.
-- **Allowance.** Saat start dan tiap 15 menit, bot me-refresh cache
-  balance/allowance di exchange. Order dari Deposit Wallet ditolak sampai
-  cache ini terisi.
+- **Allowance dan saldo.** Saat start dan tiap 15 menit, bot me-refresh cache
+  balance/allowance di exchange (order dari Deposit Wallet ditolak sampai cache
+  ini terisi) dan mencatat saldo pUSD bebas. Bot menolak start kalau saldo 0,
+  dan memberi peringatan kalau saldo kurang dari
+  `aset x POLYMM_MAX_COST_PER_MARKET`. Kemenangan di Deposit/Proxy/Safe wallet
+  tidak di-redeem otomatis, jadi saldo bebas berkurang seiring market settle.
+  Kalau order terus ditolak karena saldo atau allowance, bot mencatat error
+  yang menyarankan redeem di UI Polymarket.
+- **Atribusi fill.** Fill dihitung milik bot kalau leg maker-nya membawa API
+  key bot atau alamat maker (funder). Kalau riwayat trade menunjukkan fill
+  lebih sedikit daripada data order, settle memakai angka yang lebih besar
+  dan mencatat peringatan, supaya kerugian tidak pernah hilang dari kill switch.
 - **Ctrl-C / SIGTERM** menghentikan loop, menarik order di market yang sedang
   berjalan dan mengonfirmasi dua kali sudah kosong (fallback: cancel-all), lalu
   menunggu sampai 10 menit supaya market yang menunggu resolusi tercatat.
@@ -154,9 +165,9 @@ disimpan di `data/<paper|live>-markets.jsonl`. Market tanpa fill tidak dicatat.
   dari server CLOB.
 - `polymm balance` dan `polymm cancel-all` tidak mengirim heartbeat, jadi
   aman dijalankan di samping bot yang sedang berjalan dengan key yang sama.
-  `polymm smoke` mengirim heartbeat. Jangan jalankan smoke saat bot live
-  sedang berjalan dengan key yang sama, karena rantai heartbeat-nya akan
-  saling menimpa.
+  `polymm smoke` menolak berjalan kalau ada order terbuka di akun, atau kalau
+  ada proses lain yang mengirim heartbeat dengan API key yang sama (misalnya
+  bot live yang sedang berjalan). Smoke hanya membatalkan order miliknya sendiri.
 
 ### Wallet
 

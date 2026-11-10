@@ -134,8 +134,10 @@ async fn sleep_until(ts: u64) {
     tokio::time::sleep_until(instant_at(ts)).await;
 }
 
-/// Runs forever; the caller treats a return or panic as fatal.
-pub async fn run_asset(ctx: Arc<Ctx>, asset: String, mut venue: Venue) {
+/// Runs forever; the caller treats a return or panic as fatal. `phase`
+/// offsets this loop's cycles from the other assets', so their posts do not
+/// all draw on the shared rate budget in the same instant.
+pub async fn run_asset(ctx: Arc<Ctx>, asset: String, mut venue: Venue, phase: Duration) {
     loop {
         let now = now_s();
         let mut start = market::window_start(now);
@@ -158,6 +160,7 @@ pub async fn run_asset(ctx: Arc<Ctx>, asset: String, mut venue: Venue) {
         }
 
         sleep_until(start + ctx.cfg.start_offset_s).await;
+        tokio::time::sleep(phase).await;
         let slug = market::slug(&asset, start);
         let carried = ctx.carried.lock().expect("carried lock").remove(&slug);
 
@@ -244,6 +247,8 @@ async fn quote_market(ctx: &Ctx, venue: &mut Venue, m: &Market, seed: Fills) -> 
         match timeout_at(deadline, cycle(ctx, venue, m, &params, &mut tracker, allow_post)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => warn!(slug = %m.slug, error = %e, "cycle failed"),
+            // A cycle that runs into the stop is cut there on purpose.
+            Err(_) if deadline >= stop => tracing::debug!(slug = %m.slug, "cycle cut at the stop"),
             Err(_) => warn!(slug = %m.slug, "cycle timed out"),
         }
         ctx.ledger.set_pending(&m.slug, pending_for(m, &tracker));
@@ -682,6 +687,20 @@ async fn settle(ctx: Arc<Ctx>, m: Market, source: FillSource, estimate: Fills) {
             break estimate.clone();
         }
         tokio::time::sleep(SETTLE_RETRY).await;
+    };
+    // The order data saw more filled than the trade history reports: the
+    // trades may not be attributed to us as expected. Book the larger, so a
+    // loss is never dropped from the kill switch.
+    let fills = if estimate.cost > fills.cost + Decimal::new(1, 2) {
+        warn!(
+            slug = %m.slug,
+            trades = %fills.cost,
+            orders = %estimate.cost,
+            "trade history shows fewer fills than the order data; settling on the order data"
+        );
+        estimate
+    } else {
+        fills
     };
     if fills.cost.is_zero() {
         ctx.ledger.clear_pending(&m.slug);

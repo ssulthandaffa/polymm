@@ -45,6 +45,8 @@ const SHUTDOWN_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_RECHECK: Duration = Duration::from_millis(1500);
 const HEARTBEAT_ARM_TIMEOUT: Duration = Duration::from_secs(20);
 const ALLOWANCE_REFRESH: Duration = Duration::from_secs(15 * 60);
+/// Offset between asset loops' cycles; see `engine::run_asset`.
+const ASSET_PHASE: Duration = Duration::from_secs(1);
 
 type RawClient = clob::Client<Authenticated<Normal>>;
 
@@ -53,7 +55,8 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new("polymm=info,polymarket_client_sdk_v2=warn")
+            // serde_helpers only reports API fields the SDK does not know yet.
+            EnvFilter::new("polymm=info,polymarket_client_sdk_v2=warn,polymarket_client_sdk_v2::serde_helpers=error")
         }))
         .init();
 
@@ -104,6 +107,19 @@ async fn run(cfg: Config, live: bool) -> Result<()> {
         let client: AuthClient = Arc::new(client);
         info!(%maker, wallet = ?cfg.wallet, "authenticated");
         refresh_allowance(&client).await?;
+        let free = read_balance(&client).await?;
+        let needed = cfg.max_cost_per_market * Decimal::from(cfg.assets.len());
+        if free.is_zero() {
+            bail!("pUSD balance is 0 for {maker}; deposit before going live");
+        }
+        if free < needed {
+            warn!(
+                %free,
+                %needed,
+                "pUSD balance is below assets x POLYMM_MAX_COST_PER_MARKET; some bids will be rejected for balance"
+            );
+        }
+        info!(%free, "pUSD balance");
         allowance_task = Some(tokio::spawn(keep_allowance_fresh(Arc::clone(&client))));
         // The dead-man switch must be armed before the first order goes out.
         let (hb, handle) = heartbeat::spawn(Arc::clone(&client));
@@ -127,6 +143,7 @@ async fn run(cfg: Config, live: bool) -> Result<()> {
                 batch_size: cfg.batch_size,
                 limiter: Arc::clone(&limiter),
                 heartbeat: Arc::clone(&hb),
+                balance_rejections: Default::default(),
             }));
         }
         if cfg.auto_redeem && cfg.wallet == WalletKind::Eoa {
@@ -184,8 +201,9 @@ async fn run(cfg: Config, live: bool) -> Result<()> {
     }
 
     let mut tasks = Vec::new();
-    for (asset, venue) in assets.into_iter().zip(venues) {
-        tasks.push(tokio::spawn(engine::run_asset(Arc::clone(&ctx), asset, venue)));
+    for (i, (asset, venue)) in assets.into_iter().zip(venues).enumerate() {
+        let phase = ASSET_PHASE * i as u32;
+        tasks.push(tokio::spawn(engine::run_asset(Arc::clone(&ctx), asset, venue, phase)));
     }
 
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -341,8 +359,30 @@ async fn keep_allowance_fresh(client: AuthClient) {
         tokio::time::sleep(ALLOWANCE_REFRESH).await;
         if let Err(e) = refresh_allowance(&client).await {
             warn!(error = %e, "balance allowance refresh failed");
+            continue;
+        }
+        match read_balance(&client).await {
+            // Winnings from a Deposit, Proxy or Safe wallet stay as tokens
+            // until redeemed in the UI, so this falls as markets settle.
+            Ok(free) => info!(%free, "pUSD balance"),
+            Err(e) => warn!(error = %e, "balance read failed"),
         }
     }
+}
+
+/// Free pUSD per the exchange; the API reports it with 6 implied decimals.
+async fn read_balance(client: &AuthClient) -> Result<Decimal> {
+    let r = tokio::time::timeout(
+        SHUTDOWN_CALL_TIMEOUT,
+        client.balance_allowance(
+            BalanceAllowanceRequest::builder()
+                .asset_type(AssetType::Collateral)
+                .build(),
+        ),
+    )
+    .await
+    .context("balance request timed out")??;
+    Ok(r.balance / dec!(1_000_000))
 }
 
 async fn balance(cfg: &Config) -> Result<()> {
@@ -353,9 +393,8 @@ async fn balance(cfg: &Config) -> Result<()> {
         .balance_allowance(BalanceAllowanceRequest::builder().asset_type(AssetType::Collateral).build())
         .await?;
     println!("wallet {maker}");
-    // The unit is not documented in the SDK; show the raw value and the pUSD
-    // reading assuming 6 decimal base units.
-    println!("pUSD balance raw {} (= {} if base units)", r.balance, r.balance / dec!(1_000_000));
+    // The API reports collateral with 6 implied decimals.
+    println!("pUSD balance {}", r.balance / dec!(1_000_000));
     for (spender, allowance) in &r.allowances {
         println!("allowance {spender} {allowance}");
     }
