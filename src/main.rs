@@ -452,7 +452,27 @@ async fn balance(cfg: &Config) -> Result<()> {
 fn report(cfg: &Config, mode: &str) -> Result<()> {
     use std::collections::BTreeMap;
     let path = cfg.data_dir.join(format!("{mode}-markets.jsonl"));
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    // Markets with fills that have not settled yet (resolution takes a few
+    // minutes after the close).
+    let pending_path = cfg.data_dir.join(format!("{mode}-pending.json"));
+    let pending: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&pending_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if !pending.is_empty() {
+        println!("waiting to settle: {}", pending.keys().cloned().collect::<Vec<_>>().join(", "));
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "no settled {mode} markets yet in {} (a market settles a few minutes after it closes)",
+                path.display()
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
     #[derive(Default)]
     struct Agg {
         markets: u64,
